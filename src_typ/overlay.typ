@@ -65,4 +65,7 @@
   #if today != none {
     block(above: 20pt, text(size: 20pt, _year-progress(today)))
   }
+  #for line in data.at("stale", default: ()) {
+    block(above: 12pt, text(size: 14pt, fill: rgb("#ffb000"), "⚠ " + line))
+  }
 ]

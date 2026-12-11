@@ -119,7 +119,7 @@ struct Person {
 }
 
 /// The annual World's Billionaires List. The real-time list (`person/rtb/0`) undercounts it - it only carries fortunes Forbes can price intraday.
-fn billionaire_list() -> Result<Vec<Person>> {
+fn billionaire_list(stale: &mut Vec<String>) -> Result<Vec<Person>> {
 	let cache_path = v_utils::xdg_cache_file!("billionaires.json");
 	let cached = || parse_forbes(&std::fs::read(&cache_path)?);
 	if cache_path.exists() {
@@ -146,6 +146,7 @@ fn billionaire_list() -> Result<Vec<Person>> {
 	match fresh {
 		Err(e) if cache_path.exists() => {
 			warn!("Forbes refresh failed, reusing the expired list: {e}");
+			stale.push(format!("Forbes list from {}: {e}", modified_day(&cache_path)?));
 			cached()
 		}
 		other => other,
@@ -184,7 +185,7 @@ fn parse_forbes(raw: &[u8]) -> Result<Vec<Person>> {
 /// The cache is only ever overwritten by a successful call, so it doubles as the fallback when one fails.
 /// It is `None` when the call failed with nothing cached to fall back on; the flag is whether a
 /// later attempt could still turn it fresh.
-fn billionaire_spotlight(list: &[Person], reroll: bool) -> Result<(Option<Spotlight>, bool)> {
+fn billionaire_spotlight(list: &[Person], reroll: bool, stale: &mut Vec<String>) -> Result<(Option<Spotlight>, bool)> {
 	let cache_path = v_utils::xdg_cache_file!("billionaire_spotlight.json");
 	let cached = || -> Result<Spotlight> { Ok(serde_json::from_slice(&std::fs::read(&cache_path)?)?) };
 	if !reroll && cache_path.exists() {
@@ -211,7 +212,7 @@ fn billionaire_spotlight(list: &[Person], reroll: bool) -> Result<(Option<Spotli
 		bios = p.bios.join("\n"),
 	);
 
-	match tokio::runtime::Runtime::new()?.block_on(ask_llm::Client::default().model(ask_llm::Model::Fast).max_tokens(200).ask(prompt)) {
+	match tokio::runtime::Runtime::new()?.block_on(ask_llm::Client::default().model(ask_llm::Model::Medium).max_tokens(200).ask(prompt)) {
 		Ok(response) => {
 			let spotlight = Spotlight {
 				name: p.person_name.clone(),
@@ -226,11 +227,30 @@ fn billionaire_spotlight(list: &[Person], reroll: bool) -> Result<(Option<Spotli
 		}
 		Err(e) => {
 			let retry = matches!(e, ask_llm::Error::Recoverable(_)); // retrying a revoked key for two hours is the spam the backoff exists to avoid
+			let why = match &e {
+				ask_llm::Error::Recoverable(x) | ask_llm::Error::Unrecoverable(x) => x
+					.attempts
+					.iter()
+					.map(|a| format!("{a}: {}", miette::Diagnostic::code(a).map_or_else(|| a.failure.to_string(), |c| c.to_string())))
+					.collect::<Vec<_>>()
+					.join(", "),
+				other => other.to_string(),
+			};
 			let cached = cache_path.exists().then(cached).transpose()?;
+			stale.push(match cached {
+				Some(_) => format!("spotlight from {}: {why}", modified_day(&cache_path)?),
+				None => format!("no spotlight: {why}"),
+			});
 			warn!("Blurb call failed: {:?}", miette::Report::new(e));
 			Ok((cached, retry))
 		}
 	}
+}
+
+fn modified_day(path: &Path) -> Result<String> {
+	let out = ProcessCommand::new("date").arg("+%F").arg("-r").arg(path).output()?;
+	ensure!(out.status.success(), "date failed: {}", String::from_utf8_lossy(&out.stderr));
+	Ok(String::from_utf8(out.stdout)?.trim().to_owned())
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -580,6 +600,7 @@ fn generate_wallpaper(input_path: &Path, config: &AppConfig, quote: &wallpaper_c
 	let mut retry = false;
 	let mut stats: Vec<String> = Vec::new();
 	let mut spotlight = None;
+	let mut stale: Vec<String> = Vec::new();
 
 	if let Some(balance) = &config.balance {
 		match balance.get_value() {
@@ -599,12 +620,12 @@ fn generate_wallpaper(input_path: &Path, config: &AppConfig, quote: &wallpaper_c
 
 	if config.billionaires {
 		// Forbes' endpoint intermittently stalls behind bot protection; a missing decoration must not cost us the wallpaper.
-		match billionaire_list() {
+		match billionaire_list(&mut stale) {
 			Ok(list) => {
 				let count = format!("{} billionaires", list.len());
 				v_utils::elog!("{count}");
 				stats.push(count);
-				let (pick, retry_spotlight) = billionaire_spotlight(&list, reroll)?;
+				let (pick, retry_spotlight) = billionaire_spotlight(&list, reroll, &mut stale)?;
 				retry = retry_spotlight;
 				if let Some(s) = pick {
 					v_utils::elog!("{}", s.blurb);
@@ -618,6 +639,7 @@ fn generate_wallpaper(input_path: &Path, config: &AppConfig, quote: &wallpaper_c
 			}
 			Err(e) => {
 				warn!("Billionaire list failed: {e}");
+				stale.push(format!("no Forbes list: {e}"));
 				retry = true;
 			}
 		}
@@ -649,6 +671,7 @@ fn generate_wallpaper(input_path: &Path, config: &AppConfig, quote: &wallpaper_c
 		"quote": quote.text,
 		"author": quote.author,
 		"stats": stats,
+		"stale": stale,
 		"width": PAGE_WIDTH,
 		"height": to_pt(display_height),
 		"inset": {

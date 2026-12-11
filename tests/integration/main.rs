@@ -43,6 +43,10 @@ fn vision_fits_one_page() {
 		and thermal insulation materials. Operating 72 factories across Europe and Asia, Kolesnikov owns 50% of the enterprise.";
 	let mut overlay = payload(serde_json::json!(["balance\n$1,234.56", "3428 billionaires"]));
 	overlay["spotlight"] = serde_json::json!({ "blurb": blurb, "photo": PHOTO_HEX });
+	overlay["stale"] = serde_json::json!([
+		"Forbes list from 2026-12-07: curl failed: curl: (28) Operation timed out after 15000 milliseconds with 0 bytes received",
+		"spotlight from 2026-11-18: OpenAI `gpt-5.6-luna`: ask_llm::api::quota, Claude `claude-sonnet-5-5`: ask_llm::cli::exit, Ollama `qwen3.5:4b`: ask_llm::api::other",
+	]);
 	assert_eq!(render_pages("fits", overlay), 1);
 }
 
